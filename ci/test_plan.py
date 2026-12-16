@@ -81,6 +81,35 @@ class PlanTests(unittest.TestCase):
             self.assertFalse(plan.published({**release, **changes}))
 
 
+class ReleaseAPITests(unittest.TestCase):
+    def test_manual_release_lookup_uses_the_actions_token(self):
+        release = {"tag_name": "v0.4.17", "draft": False, "prerelease": False, "published_at": "now"}
+        response = io.BytesIO(plan.json.dumps(release).encode())
+        response.headers = {}
+
+        def open_release(request, *, timeout):
+            self.assertEqual(request.full_url, "https://api.github.com/repos/owngoal-dev/Apelin/releases/tags/v0.4.17")
+            self.assertEqual(timeout, 30)
+            if request.get_header("Authorization") != "Bearer test-actions-token":
+                raise plan.urllib.error.HTTPError(request.full_url, 403, "rate limit exceeded", {}, None)
+            self.assertNotIn("Authorization", request.headers)  # must not be forwarded on redirects
+            return response
+
+        with patch.dict(plan.os.environ, {"GH_TOKEN": "test-actions-token"}), patch.object(
+            plan.urllib.request, "urlopen", side_effect=open_release
+        ):
+            self.assertEqual(plan.stable_tags("v0.4.17"), ["v0.4.17"])
+
+    def test_release_lookup_remains_usable_without_a_token(self):
+        response = io.BytesIO(b"[]")
+        response.headers = {"Link": '<https://api.github.com/next>; rel="next"'}
+        with patch.dict(plan.os.environ, clear=True), patch.object(
+            plan.urllib.request, "urlopen", return_value=response
+        ) as request:
+            self.assertEqual(plan.api_public("releases?per_page=100&page=1"), ([], response.headers["Link"]))
+            self.assertFalse(request.call_args.args[0].has_header("Authorization"))
+
+
 class ArtifactTests(unittest.TestCase):
     def test_only_an_unexpired_artifact_with_the_exact_key_counts(self):
         with patch.dict(plan.os.environ, {"GITHUB_REPOSITORY": "owner/private"}), patch.object(

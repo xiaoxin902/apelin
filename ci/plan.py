@@ -36,6 +36,10 @@ def api_public(path):
         "Accept": "application/vnd.github+json",
         "User-Agent": "apelin-private-rootless-ci",
     })
+    if token := os.environ.get("GH_TOKEN"):
+        # Use the Actions rate limit for this public metadata request; do not
+        # forward the repository token if GitHub redirects the request.
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response), response.headers.get("Link", "")
 
