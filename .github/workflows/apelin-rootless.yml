@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Published stable upstream tag, e.g. v0.4.10 (rebuild even if an artifact exists)'
+        description: 'Latest stable upstream tag (rebuild even if an artifact exists)'
         required: true
         type: string
 
@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
       - name: Test release planning offline
         run: python3 -B -m unittest ci.test_plan
-      - name: Plan all published stable releases
+      - name: Plan the latest published stable release
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,7 +105,7 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$UPSTREAM_COMMIT" && -z "$(git status --porcelain)" ]] || {
             echo '::error::Upstream checkout is not the clean selected commit.'; exit 1;
           }
-          [[ "$PATCH_FILE" == "apelin-${TAG#v}-instructions-20k.patch" || "$PATCH_FILE" == apelin-0.4.10-instructions-20k.patch ]] || {
+          [[ "$PATCH_FILE" == "apelin-${TAG#v}-instructions-20k.patch" ]] || {
             echo '::error::Unexpected 20k patch basename.'; exit 1;
           }
           patch="../patches/${PATCH_FILE:?}"

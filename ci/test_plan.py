@@ -37,19 +37,23 @@ class PlanTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return plan.plan(self.versions if tags is None else tags, pinned or {}, manual, fingerprint)
 
-    def test_selects_a_version_specific_20k_patch_or_fallback(self):
+    def test_only_latest_version_is_planned(self):
         self.put("apelin-0.5.0-instructions-20k.patch")
         self.put("apelin-0.5.1-instructions-20k.patch")
-        jobs, problems = self.plan()
+        jobs, problems = self.plan(list(reversed(self.versions)))
         self.assertEqual(problems, [])
-        self.assertEqual([j["patch"] for j in jobs], [
-            self.fallback,
-            self.fallback,
-            "apelin-0.5.0-instructions-20k.patch",
-            "apelin-0.5.1-instructions-20k.patch",
-        ])
-        self.assertTrue(all(set(job) == {"tag", "commit", "patch", "patch_sha256", "artifact"}
-                            for job in jobs))
+        self.assertEqual([(job["tag"], job["patch"]) for job in jobs],
+                         [("v0.5.1", "apelin-0.5.1-instructions-20k.patch")])
+        plan.tag_commit.assert_called_once_with("v0.5.1")
+
+    def test_missing_latest_patch_never_builds_older_patched_version(self):
+        self.put("apelin-0.5.0-instructions-20k.patch")
+        jobs, problems = self.plan()
+        self.assertEqual(jobs, [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("apelin-0.5.1-instructions-20k.patch", problems[0])
+        plan.tag_commit.assert_not_called()
+        self.artifacts.assert_not_called()
 
     def test_scheduled_dedupe_manual_rebuild_and_digest_changes(self):
         original, _ = self.plan(["v0.4.10"])
@@ -66,12 +70,13 @@ class PlanTests(unittest.TestCase):
         self.assertNotEqual(self.plan(["v0.4.10"], fingerprint="new runner")[0][0]["artifact"],
                             changed[0]["artifact"])
 
-    def test_moved_pin_does_not_block_other_tags_or_reuse_artifacts(self):
-        jobs, problems = self.plan(self.versions[:2], pinned={"v0.4.10": "b" * 40})
-        self.assertEqual([j["tag"] for j in jobs], ["v0.4.11"])
+    def test_moved_latest_pin_does_not_build_or_check_artifacts(self):
+        self.put("apelin-0.5.1-instructions-20k.patch")
+        jobs, problems = self.plan(pinned={"v0.5.1": "b" * 40})
+        self.assertEqual(jobs, [])
         self.assertEqual(len(problems), 1)
         self.assertIn("pinned commit", problems[0])
-        self.artifacts.assert_called_once_with(jobs[0]["artifact"])
+        self.artifacts.assert_not_called()
 
     def test_stable_release_filter_is_not_changed_by_optional_patches(self):
         release = {"tag_name": "v0.4.10", "draft": False, "prerelease": False, "published_at": "now"}
@@ -84,11 +89,11 @@ class PlanTests(unittest.TestCase):
 class ReleaseAPITests(unittest.TestCase):
     def test_manual_release_lookup_uses_the_actions_token(self):
         release = {"tag_name": "v0.4.17", "draft": False, "prerelease": False, "published_at": "now"}
-        response = io.BytesIO(plan.json.dumps(release).encode())
+        response = io.BytesIO(plan.json.dumps([release]).encode())
         response.headers = {}
 
         def open_release(request, *, timeout):
-            self.assertEqual(request.full_url, "https://api.github.com/repos/owngoal-dev/Apelin/releases/tags/v0.4.17")
+            self.assertEqual(request.full_url, "https://api.github.com/repos/owngoal-dev/Apelin/releases?per_page=100&page=1")
             self.assertEqual(timeout, 30)
             if request.get_header("Authorization") != "Bearer test-actions-token":
                 raise plan.urllib.error.HTTPError(request.full_url, 403, "rate limit exceeded", {}, None)
@@ -99,6 +104,19 @@ class ReleaseAPITests(unittest.TestCase):
             plan.urllib.request, "urlopen", side_effect=open_release
         ):
             self.assertEqual(plan.stable_tags("v0.4.17"), ["v0.4.17"])
+
+    def test_latest_stable_uses_numeric_order_across_pages(self):
+        def release(tag, **fields):
+            return {"tag_name": tag, "draft": False, "prerelease": False, "published_at": "now", **fields}
+
+        pages = [([release("v0.4.99", prerelease=True), release("v0.4.17")], 'rel="next"'),
+                 ([release("v0.5.2"), release("v0.5.10"), release("v1.0.0", draft=True)], "")]
+        with patch.object(plan, "api_public", side_effect=pages) as api:
+            self.assertEqual(plan.stable_tags(""), ["v0.5.10"])
+            self.assertEqual(api.call_count, 2)
+        with patch.object(plan, "api_public", side_effect=pages):
+            with self.assertRaisesRegex(ValueError, "latest: v0.5.10"):
+                plan.stable_tags("v0.4.17")
 
     def test_release_lookup_remains_usable_without_a_token(self):
         response = io.BytesIO(b"[]")

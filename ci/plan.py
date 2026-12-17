@@ -45,13 +45,8 @@ def api_public(path):
 
 
 def stable_tags(requested):
-    if requested:
-        if version(requested) is None or version(requested) < MINIMUM:
-            raise ValueError("use a stable tag vX.Y.Z at or after v0.4.10")
-        release, _ = api_public("releases/tags/" + urllib.parse.quote(requested, safe=""))
-        if release["tag_name"] != requested or not published(release):
-            raise ValueError(f"{requested} is not a published stable release")
-        return [requested]
+    if requested and (version(requested) is None or version(requested) < MINIMUM):
+        raise ValueError("use a stable tag vX.Y.Z at or after v0.4.10")
 
     page = 1
     tags = set()
@@ -61,7 +56,10 @@ def stable_tags(requested):
             raise ValueError("upstream returned an invalid release list")
         tags.update(release["tag_name"] for release in releases if published(release))
         if 'rel="next"' not in link:
-            return sorted(tags, key=version)
+            latest = max(tags, key=version, default=None)
+            if requested and requested != latest:
+                raise ValueError(f"{requested} is not the latest published stable release (latest: {latest})")
+            return [latest] if latest else []
         page += 1
 
 
@@ -91,35 +89,25 @@ def has_artifact(prefix):
 def plan(tags, pinned, manual, fingerprint):
     if not tags:
         raise ValueError("no stable upstream releases found at or after v0.4.10")
-    fallback = ROOT / "apelin-0.4.10-instructions-20k.patch"
-    jobs, problems = [], []
-    for tag in tags:
-        patch = ROOT / f"apelin-{tag[1:]}-instructions-20k.patch"
-        if not patch.is_file():
-            patch = fallback
-        if not patch.is_file():
-            problems.append(f"{tag}: no version-specific or fallback patch is available")
-            continue
-        actual = tag_commit(tag)
-        if not isinstance(actual, str) or not SHA.fullmatch(actual):
-            problems.append(f"{tag}: upstream tag does not resolve to a commit SHA")
-            continue
-        if tag in pinned and actual != pinned[tag]:
-            problems.append(f"{tag}: upstream tag does not resolve to the pinned commit {pinned[tag]}")
-            continue
-        digest = hashlib.sha256(patch.read_bytes()).hexdigest()
-        key_input = json.dumps([actual, patch.name, digest, fingerprint], separators=(",", ":"))
-        key = hashlib.sha256(key_input.encode()).hexdigest()
-        name = f"apelin-{tag}-rootless-{key}"
-        if not manual and has_artifact(name):
-            print(f"{tag}: valid artifact already exists")
-            continue
-        print(f"{tag}: plan {actual} with {patch.name}")
-        jobs.append({"tag": tag, "commit": actual, "patch": patch.name,
-                     "patch_sha256": digest, "artifact": name})
-    if len(jobs) > 256:
-        raise ValueError("more than 256 builds pending; dispatch individual releases, then try again")
-    return jobs, problems
+    tag = max(tags, key=version)
+    patch = ROOT / f"apelin-{tag[1:]}-instructions-20k.patch"
+    if not patch.is_file():
+        return [], [f"{tag}: missing version-specific 20k patch {patch.name}"]
+    actual = tag_commit(tag)
+    if not isinstance(actual, str) or not SHA.fullmatch(actual):
+        return [], [f"{tag}: upstream tag does not resolve to a commit SHA"]
+    if tag in pinned and actual != pinned[tag]:
+        return [], [f"{tag}: upstream tag does not resolve to the pinned commit {pinned[tag]}"]
+    digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+    key_input = json.dumps([actual, patch.name, digest, fingerprint], separators=(",", ":"))
+    key = hashlib.sha256(key_input.encode()).hexdigest()
+    name = f"apelin-{tag}-rootless-{key}"
+    if not manual and has_artifact(name):
+        print(f"{tag}: valid artifact already exists")
+        return [], []
+    print(f"{tag}: plan {actual} with {patch.name}")
+    return [{"tag": tag, "commit": actual, "patch": patch.name,
+             "patch_sha256": digest, "artifact": name}], []
 
 
 def main():
